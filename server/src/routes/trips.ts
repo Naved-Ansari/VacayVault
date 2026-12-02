@@ -286,30 +286,77 @@ router.put('/:id', async (req: Request, res: Response) => {
 
     const updatedTrip = tripRes.rows[0];
 
-    // If destinations array is supplied, replace or sync destinations
+    // If destinations array is supplied, safely reconcile destinations without wiping existing IDs
     if (Array.isArray(destinations)) {
-      // First, get existing destination IDs
-      const existingDests = await client.query('SELECT id, name FROM destinations WHERE trip_id = $1', [tripId]);
-      const existingMap = new Map(existingDests.rows.map(d => [d.name.toLowerCase(), d.id]));
+      const existingDestsRes = await client.query(
+        'SELECT id, name, country FROM destinations WHERE trip_id = $1',
+        [tripId]
+      );
+      const existingDests = existingDestsRes.rows;
+      const keptDestIds = new Set<number>();
+      const finalDestinations = [];
 
-      // Clear existing and re-insert or keep
-      await client.query('DELETE FROM destinations WHERE trip_id = $1', [tripId]);
-
-      const insertedDestinations = [];
       for (const dest of destinations) {
         const destName = typeof dest === 'string' ? dest.trim() : (dest.name ? dest.name.trim() : '');
         const destCountry = typeof dest === 'object' && dest.country ? dest.country.trim() : null;
-        if (destName) {
-          const destRes = await client.query(
+        const destId = typeof dest === 'object' && dest.id ? Number(dest.id) : null;
+
+        if (!destName) continue;
+
+        // Try to match existing destination by ID first, then by name (case-insensitive)
+        const matched = existingDests.find(
+          (d: any) =>
+            (destId && d.id === destId) ||
+            (!keptDestIds.has(d.id) && d.name.toLowerCase() === destName.toLowerCase())
+        );
+
+        if (matched) {
+          // Update existing destination name/country if changed, preserving its primary key ID
+          const updated = await client.query(
+            `UPDATE destinations
+             SET name = $1, country = $2
+             WHERE id = $3
+             RETURNING id, name, country`,
+            [destName, destCountry, matched.id]
+          );
+          keptDestIds.add(matched.id);
+          finalDestinations.push(updated.rows[0]);
+        } else {
+          // Insert new destination
+          const inserted = await client.query(
             `INSERT INTO destinations (trip_id, name, country)
              VALUES ($1, $2, $3)
              RETURNING id, name, country`,
             [tripId, destName, destCountry]
           );
-          insertedDestinations.push(destRes.rows[0]);
+          keptDestIds.add(inserted.rows[0].id);
+          finalDestinations.push(inserted.rows[0]);
         }
       }
-      updatedTrip.destinations = insertedDestinations;
+
+      // Safely handle removed destinations
+      for (const oldDest of existingDests) {
+        if (!keptDestIds.has(oldDest.id)) {
+          // Check if any expenses are attached
+          const expCountRes = await client.query(
+            'SELECT COUNT(*) as count FROM expenses WHERE destination_id = $1',
+            [oldDest.id]
+          );
+          const hasExpenses = parseInt(expCountRes.rows[0].count, 10) > 0;
+          if (!hasExpenses) {
+            await client.query('DELETE FROM destinations WHERE id = $1', [oldDest.id]);
+          } else if (finalDestinations.length > 0) {
+            // Reassign to remaining destination rather than dropping to NULL
+            await client.query(
+              'UPDATE expenses SET destination_id = $1 WHERE destination_id = $2',
+              [finalDestinations[0].id, oldDest.id]
+            );
+            await client.query('DELETE FROM destinations WHERE id = $1', [oldDest.id]);
+          }
+        }
+      }
+
+      updatedTrip.destinations = finalDestinations;
     }
 
     await client.query('COMMIT');
